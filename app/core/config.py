@@ -10,7 +10,7 @@ API_PREFIX = "/api"
 DB_SCHEMA = "stock_pro"
 
 # The Vite dev server (stock_pro).
-CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", "https://rakeshsinghkushwah990-sudo.github.io"]
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
