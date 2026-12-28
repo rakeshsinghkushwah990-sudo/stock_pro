@@ -22,5 +22,8 @@ class Settings(BaseSettings):
 
     database_url: SecretStr
 
+    # Optional: only the price history API needs this.
+    breeze_api_key: SecretStr = SecretStr("")
+
 
 settings = Settings()
