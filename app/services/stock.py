@@ -1,3 +1,4 @@
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -7,6 +8,10 @@ from app.schemas.stock import StockCreate
 
 class StockAlreadyExists(Exception):
     pass
+
+
+def list_stocks(db: Session) -> list[Stock]:
+    return list(db.scalars(select(Stock).order_by(Stock.symbol)))
 
 
 def add_stock(db: Session, data: StockCreate) -> Stock:
