@@ -7,7 +7,7 @@ from app.db.session import Base
 
 
 class BreezeSession(Base):
-    """The latest Breeze login. There is only ever one row, with id 1."""
+    """The latest Breeze session. There is only ever one row, with id 1."""
 
     __tablename__ = "breeze_session"
 

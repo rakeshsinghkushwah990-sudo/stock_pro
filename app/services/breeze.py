@@ -3,9 +3,10 @@
 Docs: https://api.icicidirect.com/breezeapi/documents/index.html
 """
 
+import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
-from urllib.parse import quote
 
 import httpx
 from sqlalchemy.orm import Session
@@ -13,32 +14,48 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.breeze_session import BreezeSession
 
-LOGIN_PAGE_URL = "https://api.icicidirect.com/apiuser/login"
 CUSTOMER_URL = "https://api.icicidirect.com/breezeapi/api/v1/customerdetails"
 HISTORY_URL = "https://breezeapi.icicidirect.com/api/v2/historicalcharts"
 TIMEOUT_SECONDS = 20
 
 Interval = Literal["1minute", "5minute", "30minute", "1day"]
 
-# Breeze returns at most 1000 candles per request. NSE trades 375 minutes a day.
+# Breeze includes pre-open and after-market prices, and mixes them into its own 30-minute
+# and daily candles. So 30-minute candles are built from 5-minute ones, after dropping
+# prices outside market hours. Daily candles are used as Breeze sends them, because
+# building years of them would take too many requests; their values can differ a little.
+MARKET_OPEN = "09:15"
+MARKET_CLOSE = "15:30"
+
+# Breeze silently cuts results off at 1000 candles. These are the most candles
+# it returns for one trading day, including those outside market hours.
 MAX_CANDLES = 1000
-CANDLES_PER_DAY: dict[Interval, int] = {
-    "1minute": 375,
-    "5minute": 75,
-    "30minute": 13,
-    "1day": 1,
+CANDLES_PER_DAY = {"1minute": 385, "5minute": 78}
+
+# Breeze adds a day to its daily candles only after that day, so the newest ones are
+# built from 5-minute candles. This many calendar days fit in one request.
+RECENT_DAYS = MAX_CANDLES // CANDLES_PER_DAY["5minute"]
+
+# Longest period per interval, so one call stays well under Breeze's 100 requests a minute.
+MAX_PERIOD_DAYS: dict[Interval, int] = {
+    "1minute": 20,
+    "5minute": 100,
+    "30minute": 250,
+    "1day": 1250,  # about 5 years
 }
+PARALLEL_REQUESTS = 4
+INDIA_TIME = timezone(timedelta(hours=5, minutes=30))
 
 
 class BreezeError(Exception):
     """Breeze could not be reached or rejected the request."""
 
 
-class BreezeLoginRequired(BreezeError):
+class BreezeSessionError(BreezeError):
     """The API key or session is missing, wrong or expired."""
 
 
-class DateRangeError(ValueError):
+class PeriodTooLong(ValueError):
     pass
 
 
@@ -56,12 +73,12 @@ def _call(url: str, **kwargs) -> dict:
 
     message = str(body.get("Error") or body.get("message") or "")
     if response.status_code in (401, 403) or "session" in message.lower():
-        raise BreezeLoginRequired(message or "Breeze rejected the login")
+        raise BreezeSessionError(message or "Breeze rejected the session")
     if "no data" in message.lower():
         return {"Success": []}
     if message and url == CUSTOMER_URL:
         # For example "Public Key does not exist." when the API key is wrong.
-        raise BreezeLoginRequired(message)
+        raise BreezeSessionError(message)
     if message or response.status_code != 200 or "Success" not in body:
         raise BreezeError(message or f"Breeze returned HTTP {response.status_code}")
     return body
@@ -70,43 +87,25 @@ def _call(url: str, **kwargs) -> dict:
 def _get_api_key() -> str:
     api_key = settings.breeze_api_key.get_secret_value()
     if not api_key:
-        raise BreezeLoginRequired("BREEZE_API_KEY is not set")
+        raise BreezeSessionError("BREEZE_API_KEY is not set")
     return api_key
 
 
-def build_login_url() -> str:
-    return f"{LOGIN_PAGE_URL}?api_key={quote(_get_api_key(), safe='')}"
-
-
-def save_login(db: Session, api_session: str) -> None:
-    """Exchange the API_Session from the login page for a session token and store it."""
-    body = _call(CUSTOMER_URL, json={"SessionToken": api_session, "AppKey": _get_api_key()})
+def save_session(db: Session, session_id: str) -> None:
+    """Exchange the session ID for the token Breeze expects on every request, and store it."""
+    body = _call(CUSTOMER_URL, json={"SessionToken": session_id, "AppKey": _get_api_key()})
     token = (body["Success"] or {}).get("session_token")
     if not token:
-        raise BreezeLoginRequired("Breeze did not return a session token")
+        raise BreezeSessionError("Breeze did not return a session token")
     db.merge(BreezeSession(id=1, session_token=token, logged_in_at=datetime.now(timezone.utc)))
     db.commit()
 
 
 def _get_session_token(db: Session) -> str:
-    login = db.get(BreezeSession, 1)
-    if login is None:
-        raise BreezeLoginRequired("Nobody has logged in to Breeze yet")
-    return login.session_token
-
-
-def _check_range(interval: Interval, from_date: date, to_date: date) -> None:
-    if from_date > to_date:
-        raise DateRangeError("from_date must not be after to_date")
-    max_days = MAX_CANDLES // CANDLES_PER_DAY[interval]
-    total_days = (to_date - from_date).days + 1
-    # Markets are closed at weekends, so only weekdays count towards the limit.
-    full_weeks, extra_days = divmod(total_days, 7)
-    weekdays = full_weeks * 5 + sum(
-        (from_date + timedelta(days=i)).weekday() < 5 for i in range(extra_days)
-    )
-    if weekdays > max_days:
-        raise DateRangeError(f"Too long for {interval}: use at most {max_days} weekdays per request")
+    saved = db.get(BreezeSession, 1)
+    if saved is None:
+        raise BreezeSessionError("No Breeze session has been saved yet")
+    return saved.session_token
 
 
 def _to_candle(row: dict) -> dict:
@@ -119,12 +118,9 @@ def _to_candle(row: dict) -> dict:
     }
 
 
-def get_price_history(
-    db: Session, stock_code: str, interval: Interval, from_date: date, to_date: date
+def _fetch_candles(
+    api_key: str, token: str, stock_code: str, interval: Interval, from_date: date, to_date: date
 ) -> list[dict]:
-    _check_range(interval, from_date, to_date)
-    api_key = _get_api_key()
-    token = _get_session_token(db)
     body = _call(
         HISTORY_URL,
         params={
@@ -145,3 +141,103 @@ def get_price_history(
         return [_to_candle(row) for row in body["Success"] or []]
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise BreezeError("Breeze returned data in an unexpected format") from error
+
+
+def _is_market_hours(candle: dict) -> bool:
+    # The time is when the candle starts, so the last 5-minute candle is 15:25.
+    return MARKET_OPEN <= candle["datetime"][11:16] < MARKET_CLOSE
+
+
+def _candle_start(candle: dict, interval: Interval) -> str:
+    """Return the start time of the longer candle that this candle belongs to."""
+    if interval == "1day":
+        return f"{candle['datetime'][:10]}T00:00:00"
+    if interval == "30minute":
+        start = datetime.fromisoformat(candle["datetime"])
+        # Market candles start at 09:15, 09:45, 10:15 and so on.
+        return (start - timedelta(minutes=(start.minute - 15) % 30)).isoformat()
+    return candle["datetime"]
+
+
+def _combine(start: str, candles: list[dict]) -> dict:
+    return {
+        "datetime": start,
+        "open": candles[0]["open"],
+        "high": max(c["high"] for c in candles),
+        "low": min(c["low"] for c in candles),
+        "close": candles[-1]["close"],
+        "volume": sum(c["volume"] or 0 for c in candles),
+    }
+
+
+def _get_daily_history(api_key: str, token: str, stock_code: str, days: int) -> list[dict]:
+    """Return Breeze's daily candles, plus the newest days that it hasn't added yet."""
+    today = datetime.now(INDIA_TIME).date()
+    # Enough calendar days to cover weekends and holidays.
+    earliest = today - timedelta(days=days * 3 // 2 + 15)
+    with ThreadPoolExecutor(PARALLEL_REQUESTS) as pool:
+        recent = pool.submit(
+            _fetch_candles, api_key, token, stock_code, "5minute", today - timedelta(days=RECENT_DAYS - 1), today
+        )
+        requests = []
+        range_end = today
+        while range_end >= earliest:
+            range_start = max(range_end - timedelta(days=MAX_CANDLES - 1), earliest)
+            requests.append(pool.submit(_fetch_candles, api_key, token, stock_code, "1day", range_start, range_end))
+            range_end = range_start - timedelta(days=1)
+
+        by_day = {_candle_start(candle, "1day"): candle for request in requests for candle in request.result()}
+        latest = max(by_day, default="")
+        newer: dict[str, list[dict]] = {}
+        for candle in sorted(recent.result(), key=lambda candle: candle["datetime"]):
+            day = _candle_start(candle, "1day")
+            if day > latest and _is_market_hours(candle):
+                newer.setdefault(day, []).append(candle)
+
+    by_day.update({day: _combine(day, candles) for day, candles in newer.items()})
+    return [{**by_day[day], "datetime": day} for day in sorted(by_day)[-days:]]
+
+
+def get_price_history(db: Session, stock_code: str, interval: Interval, days: int) -> list[dict]:
+    """Return candles for the last `days` trading days, oldest first.
+
+    All except daily candles cover only 9:15 AM to 3:30 PM.
+    """
+    if days > MAX_PERIOD_DAYS[interval]:
+        raise PeriodTooLong(f"Too long for {interval}: use at most {MAX_PERIOD_DAYS[interval]}days")
+    api_key = _get_api_key()
+    token = _get_session_token(db)
+    if interval == "1day":
+        return _get_daily_history(api_key, token, stock_code, days)
+    source: Interval = "1minute" if interval == "1minute" else "5minute"
+
+    # Work backwards from today, in date ranges small enough for one Breeze request,
+    # until there are enough trading days. Weekends and holidays return nothing.
+    range_days = MAX_CANDLES // CANDLES_PER_DAY[source]
+    range_end = datetime.now(INDIA_TIME).date()
+    # Stop here for stocks that have not been listed for the whole period.
+    earliest = range_end - timedelta(days=days * 3 // 2 + 15)
+    by_day: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(PARALLEL_REQUESTS) as pool:
+        while len(by_day) < days and range_end >= earliest:
+            calendar_days = math.ceil((days - len(by_day)) * 7 / 5)
+            requests = []
+            for _ in range(math.ceil(calendar_days / range_days)):
+                range_start = max(range_end - timedelta(days=range_days - 1), earliest)
+                requests.append(
+                    pool.submit(_fetch_candles, api_key, token, stock_code, source, range_start, range_end)
+                )
+                range_end = range_start - timedelta(days=1)
+                if range_end < earliest:
+                    break
+            for request in requests:
+                for candle in request.result():
+                    if _is_market_hours(candle):
+                        by_day.setdefault(candle["datetime"][:10], []).append(candle)
+
+    candles = [candle for day in sorted(by_day)[-days:] for candle in by_day[day]]
+    candles.sort(key=lambda candle: candle["datetime"])
+    groups: dict[str, list[dict]] = {}
+    for candle in candles:
+        groups.setdefault(_candle_start(candle, interval), []).append(candle)
+    return [_combine(start, group) for start, group in groups.items()]
