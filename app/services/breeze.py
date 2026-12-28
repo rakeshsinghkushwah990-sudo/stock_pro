@@ -11,7 +11,7 @@ from typing import Literal
 import httpx
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import INDIA_TIME, settings
 from app.models.breeze_session import BreezeSession
 
 CUSTOMER_URL = "https://api.icicidirect.com/breezeapi/api/v1/customerdetails"
@@ -44,7 +44,6 @@ MAX_PERIOD_DAYS: dict[Interval, int] = {
     "1day": 1250,  # about 5 years
 }
 PARALLEL_REQUESTS = 4
-INDIA_TIME = timezone(timedelta(hours=5, minutes=30))
 
 
 class BreezeError(Exception):

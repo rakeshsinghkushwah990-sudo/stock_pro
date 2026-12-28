@@ -20,7 +20,7 @@ def add_stock(db: Session, data: StockCreate) -> Stock:
     try:
         db.commit()
     except IntegrityError as error:
-        # The symbol is the primary key, so the database rejects duplicates.
+        # The symbol is unique, so the database rejects duplicates.
         db.rollback()
         raise StockAlreadyExists from error
     return stock

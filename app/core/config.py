@@ -1,3 +1,4 @@
+from datetime import timedelta, timezone
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -5,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 APP_NAME = "Stock Pro API"
 API_PREFIX = "/api"
+INDIA_TIME = timezone(timedelta(hours=5, minutes=30))
 
 # All tables live in this Postgres schema, inside Supabase's main database.
 DB_SCHEMA = "stock_pro"
