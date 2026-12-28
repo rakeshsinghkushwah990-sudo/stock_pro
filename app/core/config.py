@@ -1,0 +1,26 @@
+from pathlib import Path
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+APP_NAME = "Stock Pro API"
+API_PREFIX = "/api"
+
+# All tables live in this Postgres schema, inside Supabase's main database.
+DB_SCHEMA = "stock_pro"
+
+# The Vite dev server (stock_pro).
+CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+
+class Settings(BaseSettings):
+    """Private values, read from environment variables or the .env file."""
+
+    model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore")
+
+    database_url: SecretStr
+
+
+settings = Settings()
