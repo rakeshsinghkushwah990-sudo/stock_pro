@@ -24,8 +24,10 @@ class Settings(BaseSettings):
 
     database_url: SecretStr
 
-    # Optional: only the price history API needs this.
+    # Optional: only the price history and quotes APIs need this.
     breeze_api_key: SecretStr = SecretStr("")
+    # Optional: only the quotes API needs this, to sign its requests.
+    breeze_secret_key: SecretStr = SecretStr("")
 
 
 settings = Settings()

@@ -3,6 +3,8 @@
 Docs: https://api.icicidirect.com/breezeapi/documents/index.html
 """
 
+import hashlib
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -16,6 +18,7 @@ from app.models.breeze_session import BreezeSession
 
 CUSTOMER_URL = "https://api.icicidirect.com/breezeapi/api/v1/customerdetails"
 HISTORY_URL = "https://breezeapi.icicidirect.com/api/v2/historicalcharts"
+QUOTES_URL = "https://api.icicidirect.com/breezeapi/api/v1/quotes"
 TIMEOUT_SECONDS = 20
 
 Interval = Literal["1minute", "5minute", "30minute", "1day"]
@@ -52,6 +55,14 @@ class BreezeError(Exception):
 
 class BreezeSessionError(BreezeError):
     """The API key or session is missing, wrong or expired."""
+
+
+class BreezeSecretMissing(BreezeError):
+    """The secret key, needed to sign some requests, is not set."""
+
+
+class QuoteNotFound(LookupError):
+    pass
 
 
 class PeriodTooLong(ValueError):
@@ -240,3 +251,71 @@ def get_price_history(db: Session, stock_code: str, interval: Interval, days: in
     for candle in candles:
         groups.setdefault(_candle_start(candle, interval), []).append(candle)
     return [_combine(start, group) for start, group in groups.items()]
+
+
+def _signed_call(url: str, api_key: str, token: str, params: dict[str, str]) -> dict:
+    """Call an endpoint that needs a checksum of the time, the request body and the secret key."""
+    secret_key = settings.breeze_secret_key.get_secret_value()
+    if not secret_key:
+        raise BreezeSecretMissing("BREEZE_SECRET_KEY is not set")
+    # The body sent must be exactly the text that was signed.
+    payload = json.dumps(params, separators=(",", ":"))
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    checksum = hashlib.sha256((timestamp + payload + secret_key).encode()).hexdigest()
+    return _call(
+        url,
+        content=payload,
+        headers={
+            "Content-Type": "application/json",
+            "X-Checksum": f"token {checksum}",
+            "X-Timestamp": timestamp,
+            "X-AppKey": api_key,
+            "X-SessionToken": token,
+        },
+    )
+
+
+def _to_quote(row: dict) -> dict:
+    """Keep the useful fields under clearer names; Breeze sends some numbers as text."""
+    traded_at = row.get("ltt")
+    return {
+        "stock_code": row["stock_code"],
+        "exchange": row["exchange_code"],
+        "last_price": float(row["ltp"]),
+        "last_traded_at": datetime.strptime(traded_at, "%d-%b-%Y %H:%M:%S").isoformat() if traded_at else None,
+        "change_percent": float(row["ltp_percent_change"]),
+        **{field: float(row[field]) for field in ("open", "high", "low", "previous_close")},
+        "volume": int(row["total_quantity_traded"]),
+        "best_bid_price": float(row["best_bid_price"]),
+        "best_bid_quantity": int(row["best_bid_quantity"]),
+        "best_offer_price": float(row["best_offer_price"]),
+        "best_offer_quantity": int(row["best_offer_quantity"]),
+        "upper_circuit": float(row["upper_circuit"]),
+        "lower_circuit": float(row["lower_circuit"]),
+    }
+
+
+def get_quote(db: Session, stock_code: str) -> dict:
+    """Return the latest NSE price of one stock."""
+    body = _signed_call(
+        QUOTES_URL,
+        _get_api_key(),
+        _get_session_token(db),
+        {
+            "stock_code": stock_code,
+            "exchange_code": "NSE",
+            # Only futures and options use these three, but Breeze expects them to be present.
+            "expiry_date": "",
+            "product_type": "cash",
+            "right": "",
+            "strike_price": "",
+        },
+    )
+    try:
+        # Ignore rows for any other exchange.
+        for row in body["Success"] or []:
+            if row["exchange_code"] == "NSE":
+                return _to_quote(row)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise BreezeError("Breeze returned data in an unexpected format") from error
+    raise QuoteNotFound(f"No NSE quote found for stock code {stock_code}")

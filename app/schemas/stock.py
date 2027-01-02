@@ -18,6 +18,7 @@ class StockRead(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    id: int
     symbol: str
     name: str
     sector: str
